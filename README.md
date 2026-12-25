@@ -5,15 +5,6 @@
 > <span style="color:#FFB86C">**Plateforme de laboratoire**</span> : **Arch Linux** (x86-64, AArch64, multi-architectures par emulation)  
 > <span style="color:#BD93F9">**Objet**</span> : Guide complet, progressif et de niveau professionnel pour apprendre la reverse engineering depuis les fondamentaux jusqu'a l'analyse avancee de binaires, de protocoles, de firmware et de logiciels.
 
----
-
-## <span style="color:#FF79C6">**Avertissement et cadre d'utilisation**</span>
-
-> [<span style="color:#FF79C6">**LEGAL**</span>] Ce document est un support de **formation, de recherche defensive, d'audit autorise et d'entranement CTF**. L'analyse de logiciels tiers, le contournement de protections techniques et les tests de vulnerabilites ne sont autorises que sur vos propres systemes, en laboratoire isole, ou avec une autorisation ecrite explicite du detenteur des droits. Respectez le droit applicable dans votre juridiction.
-
-> [<span style="color:#FF5555">**SECURITE**</span>] Aucun echantillon inconnu ou suspect ne doit etre execute sur une machine de travail : utilisez une **VM isolee** (QEMU/KVM + libvirt, reseau isole, snapshot propre, aucun partage de dossier). La theorie presentee ici sert a **comprendre et defendre**, jamais a nuire.
-
----
 
 ## <span style="color:#8BE9FD">**Comment lire ce document**</span>
 

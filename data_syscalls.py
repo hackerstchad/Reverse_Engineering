@@ -1,0 +1,230 @@
+# -*- coding: utf-8 -*-
+"""Tables de syscalls Linux x86-64 et AArch64 (asm-generic) + descriptions FR.
+Les tables sont extraites des sources du noyau Linux (syscall_64.tbl et unistd.h).
+"""
+
+import os
+import re
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# (nom, categorie, prototype simplifie, role, interet en reverse)
+SYSCALL_INFO = [
+("read", "Fichiers/IO", "ssize_t read(int fd, void *buf, size_t count)", "Lit count octets depuis le descripteur fd vers buf.", "Lecture de fichier, de socket ou d'entree standard ; premier point d'observation pour un dropper ou un C2."),
+("write", "Fichiers/IO", "ssize_t write(int fd, const void *buf, size_t count)", "Ecrit count octets de buf vers fd.", "fd=1 (stdout), fd=2 (stderr), ou ecriture dans un fichier/socket ; ideal pour hooker avec Frida/strace."),
+("open", "Fichiers", "int open(const char *pathname, int flags, mode_t mode)", "Ouvre un chemin et retourne un file descriptor.", "O_Flags (O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x40, O_APPEND=0x400, O_TRUNC=0x200)."),
+("openat", "Fichiers", "int openat(int dirfd, const char *pathname, int flags, mode_t)", "Variante relative a dirfd (AT_FDCWD=-100).", "Syscall de fait sur les architectures modernes (ARM64 n'a pas `open`), utilise par les path evadeurs."),
+("close", "Fichiers", "int close(int fd)", "Ferme un descripteur.", "Marque souvent la fin d'une lecture de fichier ou de connexion."),
+("stat", "Fichiers", "int stat(const char *path, struct stat *statbuf)", "Recupere les metadonnees d'un chemin.", "Anti-sandbox : verifier la taille d'un fichier, le nombre de liens ou les attributs (st_nlink)."),
+("fstat", "Fichiers", "int fstat(int fd, struct stat *statbuf)", "Metadonnees d'un descripteur ouvert.", "Utilise pour obtenir la taille d'un fichier avant mmap ou allocation."),
+("lstat", "Fichiers", "int lstat(const char *path, struct stat *statbuf)", "Comme stat sans suivre les liens symboliques.", "Detection de liens symboliques et verification d'integrite."),
+("statx", "Fichiers", "int statx(int dirfd, const char *path, int flags, unsigned mask, struct statx *buf)", "Statistiques etendues (timestamps nanosecondes, btime, inode).", "Present dans le code moderne ; les masques STATX_* indiquent les champs consultes."),
+("lseek", "Fichiers", "off_t lseek(int fd, off_t offset, int whence)", "Deplace le curseur de lecture/ecriture.", "SEEK_SET=0, SEEK_CUR=1, SEEK_END=2 ; sert aussi a obtenir la taille (`lseek(fd,0,SEEK_END)`)."),
+("pread64", "Fichiers", "ssize_t pread64(int fd, void *buf, size_t n, off_t off)", "Lit a une position absolue sans modifier le curseur.", "Typique des parseurs ELF/PE et des chargeurs qui lisent des sections par offset."),
+("pwrite64", "Fichiers", "ssize_t pwrite64(int fd, const void *buf, size_t n, off_t off)", "Ecrit a une position absolue.", "Patch de fichier, ecriture de configuration ou de dump."),
+("readv", "Fichiers/IO", "ssize_t readv(int fd, const struct iovec *iov, int iovcnt)", "Lecture scatter/gather dans plusieurs tampons.", "Optimisation reseau/fichier ; les iovec pointent vers des zones distinctes."),
+("writev", "Fichiers/IO", "ssize_t writev(int fd, const struct iovec *iov, int iovcnt)", "Ecriture scatter/gather.", "Construction de requetes HTTP ou de messages de protocole sans copie."),
+("access", "Fichiers", "int access(const char *path, int mode)", "Verifie les droits (R_OK=4, W_OK=2, X_OK=1, F_OK=0).", "Tres frequent en anti-VM/anti-sandbox pour tester la presence de fichiers de virtualisation."),
+("faccessat", "Fichiers", "int faccessat(int dirfd, const char *path, int mode, int flags)", "access relatif a un repertoire.", "Variante moderne ; AT_EACCESS utilise les identites effectives."),
+("dup", "Fichiers", "int dup(int oldfd)", "Duplique un descripteur.", "Redirection de stdin/stdout avant un execve (reverse shell classique)."),
+("dup2", "Fichiers", "int dup2(int oldfd, int newfd)", "Duplique vers un numero precis.", "Motif `dup2(sock, 0); dup2(sock, 1); dup2(sock, 2)` signature d'un shell interactif distant."),
+("dup3", "Fichiers", "int dup3(int oldfd, int newfd, int flags)", "dup2 avec O_CLOEXEC.", "Variante moderne ; O_CLOEXEC=0x80000."),
+("pipe", "IPC", "int pipe(int pipefd[2])", "Cree un tube (lecture pipefd[0], ecriture pipefd[1]).", "Communication inter-processus, capture de sortie d'un Child Process."),
+("pipe2", "IPC", "int pipe2(int pipefd[2], int flags)", "tube avec O_CLOEXEC/O_NONBLOCK.", "Evite les fuites de fd lors d'execve."),
+("fcntl", "Fichiers", "int fcntl(int fd, int cmd, ...)", "Operation de controle (F_GETFL=3, F_SETFL=4, F_SETFD=2, F_DUPFD=0).", "Passage en non-bloquant (O_NONBLOCK=0x800) ou fermeture a l'exec (FD_CLOEXEC=1)."),
+("ioctl", "Fichiers/IO", "int ioctl(int fd, unsigned long request, ...)", "Operation specifique a un peripherique ou un sous-systeme.", "Numero encode (dir,size,type,nr) ; TIOCGSERIAL, FIONREAD, SIOCGIFCONF : indicateurs d'anti-debug ou de RESeau."),
+("mmap", "Memoire", "void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)", "Mappe une zone memoire ou un fichier.", "PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4 ; MAP_ANONYMOUS=0x20. Utilise pour charger un payload avec RWX ou lire un binaire."),
+("mprotect", "Memoire", "int mprotect(void *addr, size_t len, int prot)", "Modifie les droits d'une page deja mappee.", "Signature classique d'un unpacker (RW -> RX apres dechiffrement) ou d'un exploit (RWX)."),
+("munmap", "Memoire", "int munmap(void *addr, size_t len)", "Demappe une zone.", "Nettoyage apres execution d'un payload fileless ou chargement d'une bibliotheque manuelle (manual mapping)."),
+("brk", "Memoire", "int brk(void *addr)", "Deplace la fin du segment de donnees (tas historique).", "Allocation brute ; le tas moderne utilise surtout mmap."),
+("mremap", "Memoire", "void *mremap(void *old, size_t old_sz, size_t new_sz, int flags)", "Redimensionne/deplace un mapping.", "Utilise dans les relocateurs et certains implants pour evadez les detections de mprotect."),
+("madvise", "Memoire", "int madvise(void *addr, size_t len, int advice)", "Conseil au noyau (MADV_DONTNEED, MADV_WIPEONFORK...).", "MADV_DONTNEED sert a effacer un secret en memoire ou a nettoyer un dump."),
+("msync", "Memoire", "int msync(void *addr, size_t len, int flags)", "Synchronise un mapping avec le fichier.", "Persistance d'un fichier mappe."),
+("mincore", "Memoire", "int mincore(void *addr, size_t len, unsigned char *vec)", "Indique quelles pages sont residentes en RAM.", "Anti-analysis : detection de pages swappees / timing ; utilise aussi par des outils de forensic."),
+("mlock", "Memoire", "int mlock(const void *addr, size_t len)", "Empeche le swap d'une zone.", "Protection de clefs cryptographiques ou de structures sensibles."),
+("fork", "Processus", "pid_t fork(void)", "Cree un processus fils par copie sur ecriture.", "Daemonisation, sandbox parent-enfant, anti-debug (ptrace sur le fils)."),
+("vfork", "Processus", "pid_t vfork(void)", "fork avec partage de memoire jusqu'a execve.", "Variante historique optimisee."),
+("clone", "Processus", "int clone(unsigned long flags, void *stack, ...)", "Cree un thread ou un processus avec contraintes fines (namespaces, cgroup, signals).", "Glibc pthread_create, conteneurs, et certaines techniques d'isolation/offensive (CLONE_NEWUSER)."),
+("clone3", "Processus", "pid_t clone3(struct clone_args *args, size_t size)", "Version extensible de clone.", "Present sur noyaux recents ; arguments dans une structure."),
+("execve", "Processus", "int execve(const char *path, char *const argv[], char *const envp[])", "Remplace le processus courant par un nouveau programme.", "Point central pour identifier un dropper/launcher : strace -e trace=execve."),
+("execveat", "Processus", "int execveat(int dirfd, const char *path, ...)", "execve relatif a un fd (ou via /proc/self/fd).", "Execution depuis un descripteur memoire/fichier pour eviter un chemin disque."),
+("exit", "Processus", "void exit(int status)", "Termine le processus (version simple, sans atexit).", "Code de retour utile comme oracle dans un crackme (exit(0) = success)."),
+("exit_group", "Processus", "void exit_group(int status)", "Termine tous les threads du groupe (glibc exit).", "Syscall de sortie typique d'un binaire lie a la glibc."),
+("wait4", "Processus", "pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)", "Attend la fin d'un fils et recupere son statut.", "Surveiller un enfant ou recuperer un code d'erreur."),
+("waitid", "Processus", "int waitid(idtype_t type, id_t id, siginfo_t *info, int options)", "Attente flexible d'un evenement fils.", "WNOWAIT permet d'inspecter sans reap."),
+("getpid", "Processus", "pid_t getpid(void)", "Retourne l'identifiant du processus.", "Anti-debug : comparaison avec TracerPid / ppid ; generation de clefs derimees du PID."),
+("getppid", "Processus", "pid_t getppid(void)", "Retourne le PID du parent.", "Si le parent n'est pas le shell attendu (ou est gdb), le binaire peut s'arreter."),
+("gettid", "Processus", "pid_t gettid(void)", "Retourne l'identifiant du thread (TID).", "Journalisation multithread, anti-analysis."),
+("getuid", "Processus", "uid_t getuid(void)", "Identifiant utilisateur reel.", "Verifications de privilege (root=0) ou de sandbox."),
+("geteuid", "Processus", "uid_t geteuid(void)", "Identifiant utilisateur effectif.", "Controle d'execution en tant que root / SUID."),
+("getgid", "Processus", "gid_t getgid(void)", "Identifiant de groupe reel.", "Controle d'acces."),
+("getegid", "Processus", "gid_t getegid(void)", "Identifiant de groupe effectif.", "Controle d'acces SUID/SGID."),
+("setuid", "Processus", "int setuid(uid_t uid)", "Change l'identite utilisateur.", "Drop de privileges ou elevation via binaire SUID (vulnerabilite classique)."),
+("setgid", "Processus", "int setgid(gid_t gid)", "Change le groupe effectif.", "Gestion des privileges."),
+("getresuid", "Processus", "int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid)", "Lit les trois identites (reelle, effective, sauvee).", "Analyse de binaires SUID et d'elevation."),
+("setresuid", "Processus", "int setresuid(uid_t ruid, uid_t euid, uid_t suid)", "Fixe les trois identites.", "Drop de privileges irreversible ou restauration."),
+("setsid", "Processus", "pid_t setsid(void)", "Cree une nouvelle session sans terminal de controle.", "Signature de daemonisation (detachement du tty, anti-debug)."),
+("getsid", "Processus", "pid_t getsid(pid_t pid)", "Retourne l'ID de session.", "Detection de session / terminal."),
+("setpgid", "Processus", "int setpgid(pid_t pid, pid_t pgid)", "Place un processus dans un groupe.", "Gestion de Job Control et de groupes de processus."),
+("prctl", "Securite", "int prctl(int option, unsigned long a2, ...)", "Controle du processus (PR_SET_NAME=15, PR_SET_NO_NEW_PRIVS=38, PR_SET_SECCOMP=22, PR_SET_DUMPABLE=4).", "PR_SET_DUMPABLE(0) empeche ptrace/gdb : anti-debugging classique ; PR_SET_NAME modifie le nom visible dans /proc."),
+("arch_prctl", "Securite", "int arch_prctl(int code, unsigned long addr)", "Controle specifique a l'architecture (ARCH_SET_FS=0x1002 sur x86-64).", "ARCH_SET_FS installe le canary et le TLS ; présent au debut de tout programme glibc x86-64."),
+("seccomp", "Securite", "int seccomp(unsigned int op, unsigned int flags, void *args)", "Installe un filtre BPF limitant les syscalls.", "SECCOMP_MODE_FILTER=2 ; une fois actif, les syscalls interdits levent SIGSYS (31)."),
+("ptrace", "Debogage", "long ptrace(enum ptrace_request, pid_t pid, unsigned long addr, unsigned long data)", "Permet a un traceur d'inspecter/controler un processus.", "PTRACE_TRACEME=0 : un programme se trace lui-meme pour empecher un second debogueur (anti-debug majeur)."),
+("capget", "Securite", "int capget(cap_user_header_t hdr, cap_user_data_t datap)", "Lit les capabilities POSIX.", "Verification de privileges fines (CAP_SYS_ADMIN, CAP_SYS_PTRACE)."),
+("capset", "Securite", "int capset(cap_user_header_t hdr, const cap_user_data_t data)", "Modifie les capabilities.", "Elevation ou reduction de privileges."),
+("kill", "Signaux", "int kill(pid_t pid, int sig)", "Envoie un signal a un processus/groupe.", "SIGKILL=9, SIGTERM=15, SIGSTOP=19, SIGCONT=18."),
+("tgkill", "Signaux", "int tgkill(int tgid, int tid, int sig)", "Envoie un signal a un thread precis.", "Utilise par la glibc pour pthread_kill et par le runtime Go/Java."),
+("tkill", "Signaux", "int tkill(int tid, int sig)", "Variante historique de tgkill.", "Present sur x86-64 (numero 200)."),
+("rt_sigaction", "Signaux", "int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *oact, size_t sz)", "Installe un gestionnaire de signal.", "SA_SIGINFO=4, SA_RESTART=0x10000000 ; un handler peut etre utilise pour anti-debug ou recovery de crash."),
+("rt_sigprocmask", "Signaux", "int rt_sigprocmask(int how, const sigset_t *set, sigset_t *old, size_t sz)", "Bloque/debloque des signaux.", "SIG_BLOCK=0, SIG_UNBLOCK=1, SIG_SETMASK=2."),
+("rt_sigreturn", "Signaux", "int rt_sigreturn(void)", "Restaure le contexte depuis la pile apres un signal.", "Gadget rare mais puissant en exploitation (sigreturn-oriented programming / SROP)."),
+("rt_sigtimedwait", "Signaux", "int rt_sigtimedwait(...)", "Attend un signal avec timeout.", "Synchronisation et timeouts."),
+("sigaltstack", "Signaux", "int sigaltstack(const stack_t *ss, stack_t *old_ss)", "Definit une pile alternative pour les handlers.", "Utilise par les runtimes et par les protections de stack overflow."),
+("nanosleep", "Temps", "int nanosleep(const struct timespec *req, struct timespec *rem)", "Suspend l'execution pour une duree precise.", "Anti-sandbox : un `sleep(60)` ou des pauses repetees trahissent un comportement malveillant ou un anti-analysis."),
+("clock_nanosleep", "Temps", "int clock_nanosleep(clockid_t, int flags, const struct timespec *, struct timespec *)", "Sommeil sur une horloge precise (TIMER_ABSTIME).", "Attente absolue, boucles de beacon C2."),
+("clock_gettime", "Temps", "int clock_gettime(clockid_t clk_id, struct timespec *tp)", "Lit une horloge monotone/reelle (CLOCK_MONOTONIC=1, CLOCK_REALTIME=0).", "Mesure de delta temporel (anti-debug par timing) ou generation de nonce/graine."),
+("clock_settime", "Temps", "int clock_settime(clockid_t, const struct timespec *)", "Regle une horloge (privilegie).", "Modification de l'horloge systeme : comportement suspect, souvent lie a des tentatives d'evasion de logs."),
+("gettimeofday", "Temps", "int gettimeofday(struct timeval *tv, struct timezone *tz)", "Lit l'heure en secondes + microsecondes.", "Timestamps, seeds, anti-analysis."),
+("setitimer", "Temps", "int setitimer(int which, const struct itimerval *, struct itimerval *)", "Programme une alarme (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF).", "Timeout anti-debug : si l'analyse dure trop longtemps, le programme s'arrete."),
+("alarm", "Temps", "unsigned int alarm(unsigned int seconds)", "Demande un SIGALRM apres N secondes.", "Equivalent simplifie de setitimer, frequemment vu dans les crackmes anti-debug."),
+("socket", "Reseau", "int socket(int domain, int type, int protocol)", "Cree un socket (AF_INET=2, AF_INET6=10, AF_UNIX=1 ; SOCK_STREAM=1, SOCK_DGRAM=2).", "Premiere brique reseau ; avec AF_INET + SOCK_STREAM, suivre connect/bind/listen."),
+("socketpair", "Reseau", "int socketpair(int domain, int type, int protocol, int sv[2])", "Cree une paire de sockets connectees.", "IPC locale, canal parent-enfant."),
+("connect", "Reseau", "int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen)", "Initie une connexion sortante.", "Adresse IP + port du C2 ; on y lit la structure sockaddr_in (sin_family=2, sin_port en big-endian, sin_addr)."),
+("bind", "Reseau", "int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)", "Associe une adresse locale.", "Bind shell ou serveur local (souvent 127.0.0.1:<port> pour un proxy)."),
+("listen", "Reseau", "int listen(int sockfd, int backlog)", "Met un socket en ecoute.", "Serveur en attente de connexions entrantes."),
+("accept", "Reseau", "int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)", "Accepte une connexion entrante.", "Debut d'une session de bind shell ou d'un service."),
+("accept4", "Reseau", "int accept4(int, struct sockaddr *, socklen_t *, int flags)", "accept avec SOCK_NONBLOCK/SOCK_CLOEXEC.", "Variante moderne."),
+("sendto", "Reseau", "ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *, socklen_t)", "Envoie un datagramme (UDP) ou sur socket connectee.", "Exfiltration UDP, DNS tunneling, beacons."),
+("recvfrom", "Reseau", "ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *, socklen_t *)", "Recoit un datagramme avec adresse source.", "Commandes C2 UDP, detection de reponse du serveur."),
+("sendmsg", "Reseau", "ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)", "Envoie avec message controle (ancillary data).", "Passage de descripteurs (SCM_RIGHTS), en-tetes MSG_*."),
+("recvmsg", "Reseau", "ssize_t recvmsg(int fd, struct msghdr *msg, int flags)", "Recoit avec message controle.", "Reception de fd ou de metadonnees."),
+("sendfile", "Reseau/Fichiers", "ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count)", "Copie fichier -> socket dans le noyau (zero-copy).", "Exfiltration de fichiers efficace."),
+("setsockopt", "Reseau", "int setsockopt(int fd, int level, int optname, const void *optval, socklen_t)", "Configure un socket (SOL_SOCKET, SO_REUSEADDR, IP_TTL).", "SO_REUSEADDR, IP_HDRINCL (raw socket spoofing), TCP_NODELAY."),
+("getsockopt", "Reseau", "int getsockopt(int fd, int level, int optname, void *optval, socklen_t *)", "Lit une option de socket.", "SO_ERROR, verification d'etat."),
+("getsockname", "Reseau", "int getsockname(int fd, struct sockaddr *, socklen_t *)", "Adresse locale d'un socket.", "Reconnaissance de l'interface/port utilise."),
+("getpeername", "Reseau", "int getpeername(int fd, struct sockaddr *, socklen_t *)", "Adresse distante d'un socket.", "Identification du pair (C2)."),
+("shutdown", "Reseau", "int shutdown(int fd, int how)", "Ferme tout ou partie d'une connexion (SHUT_RD=0, SHUT_WR=1, SHUT_RDWR=2).", "Fin propre d'une session reseau."),
+("socketcall", "Reseau (i386)", "int socketcall(int call, unsigned long *args)", "Dispatch des operations socket en 32 bits.", "Present uniquement en compatibilite i386 ; sur x86-64, les syscalls socket sont directs."),
+("poll", "IO", "int poll(struct pollfd *fds, nfds_t nfds, int timeout)", "Attend la disponibilite de descripteurs.", "POLLIN=1, POLLOUT=4 ; boucle d'evenements d'un serveur ou C2."),
+("ppoll", "IO", "int ppoll(...)", "poll avec masque de signaux et timeout nanosecondes.", "Serveurs evenementiels / event loop modernes."),
+("select", "IO", "int select(int nfds, fd_set *, fd_set *, fd_set *, struct timeval *)", "Attend sur plusieurs fd (FD_SETSIZE=1024).", "Event loop historique."),
+("pselect6", "IO", "int pselect6(...)", "select avec masque de signaux atomique.", "Variante moderne."),
+("epoll_create1", "IO", "int epoll_create1(int flags)", "Cree une instance epoll (EPOLL_CLOEXEC=0x80000).", "Serveur haute performance (nginx, Go netpoller, C2 asynchrone)."),
+("epoll_ctl", "IO", "int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev)", "Ajoute/modifie/supprime un fd surveille (EPOLL_CTL_ADD=1).", "Observation des fd de sockets surveilles."),
+("epoll_wait", "IO", "int epoll_wait(int epfd, struct epoll_event *ev, int max, int timeout)", "Attend des evenements prets.", "Boucle principale d'un serveur."),
+("epoll_pwait", "IO", "int epoll_pwait(...)", "epoll_wait avec masque de signaux.", "Variante avec signaux."),
+("eventfd2", "IPC", "int eventfd2(unsigned int initval, int flags)", "Compteur de notification noyau utilisable comme fd.", "Runtimes async (libuv, Tokio, Go)."),
+("inotify_init1", "Fichiers", "int inotify_init1(int flags)", "Cree une instance de surveillance de fichiers.", "Malware attendant l'insertion d'une cle USB ou la modification d'un fichier (autorun)."),
+("inotify_add_watch", "Fichiers", "int inotify_add_watch(int fd, const char *path, uint32_t mask)", "Surveille un chemin (IN_CREATE=0x100, IN_MODIFY=0x2, IN_DELETE=0x200).", "Detection de fichiers nouvellement crees (ransomware, dropper)."),
+("inotify_rm_watch", "Fichiers", "int inotify_rm_watch(int fd, int wd)", "Retire une surveillance.", "Nettoyage."),
+("shmget", "IPC", "int shmget(key_t key, size_t size, int shmflg)", "Cree/obtient un segment de memoire partagee System V.", "IPC classique, parfois utilise pour cacher un payload hors du tas."),
+("shmat", "IPC", "void *shmat(int shmid, const void *addr, int flag)", "Attache un segment partage a l'espace d'adressage.", "Acces au payload partage."),
+("shmctl", "IPC", "int shmctl(int shmid, int cmd, struct shmid_ds *)", "Controle d'un segment (IPC_RMID=0, IPC_STAT=2).", "Destruction de traces (IPC_RMID)."),
+("semget", "IPC", "int semget(key_t, int nsems, int semflg)", "Ensemble de semaphores System V.", "Synchronisation inter-processus."),
+("semop", "IPC", "int semop(int semid, struct sembuf *sops, size_t n)", "Operation sur semaphores (P/V).", "Attente bloquante."),
+("msgget", "IPC", "int msgget(key_t key, int msgflg)", "File de messages System V.", "IPC de commande et controle."),
+("msgsnd", "IPC", "int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)", "Envoie un message.", "Transmission de taches a un processus de travail."),
+("msgrcv", "IPC", "ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg)", "Recoit un message.", "Boucle de traitement de commandes."),
+("futex", "IPC", "int futex(uint32_t *uaddr, int futex_op, uint32_t val, ...)", "Verrou rapide en espace utilisateur avec attente noyau.", "Fondement de pthread_mutex, std::mutex et des spinlocks ; FUTEX_WAIT=0, FUTEX_WAKE=1, FUTEX_PRIVATE_FLAG=128."),
+("getrandom", "Securite", "ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)", "Recupere des octets aleatoires du noyau (GRND_NONBLOCK=1).", "Generation de canary, clefs, nonces et identifiants ; sa presence indique une logique crypto ou anti-detection."),
+("mknod", "Fichiers", "int mknod(const char *path, mode_t mode, dev_t dev)", "Cree un noeud special (fifo, peripherique).", "Creation de FIFO pour IPC ou de peripheriques (privilegie)."),
+("mknodat", "Fichiers", "int mknodat(int dirfd, const char *, mode_t, dev_t)", "mknod relatif a dirfd.", "Variante moderne."),
+("mkdir", "Fichiers", "int mkdir(const char *path, mode_t mode)", "Cree un repertoire.", "Preparation de repertoire de persistance ou de staging."),
+("mkdirat", "Fichiers", "int mkdirat(int dirfd, const char *, mode_t)", "mkdir relatif a dirfd.", "Variante moderne."),
+("unlink", "Fichiers", "int unlink(const char *path)", "Supprime un lien (nom de fichier).", "Auto-suppression (self-delete) d'un dropper apres execution ; si le fichier reste ouvert, le code tourne encore."),
+("unlinkat", "Fichiers", "int unlinkat(int dirfd, const char *path, int flags)", "unlink/rmdir relatif (AT_REMOVEDIR=0x200).", "Suppression de fichiers temporaires ou de traces."),
+("rename", "Fichiers", "int rename(const char *old, const char *new)", "Renomme/deplace un fichier.", "Ransomware (extension .locked), remplacement atomique de binaire (persistance)."),
+("renameat", "Fichiers", "int renameat(int olddirfd, const char *, int newdirfd, const char *)", "rename avec repertoires de reference.", "Variante moderne."),
+("renameat2", "Fichiers", "int renameat2(..., unsigned int flags)", "rename avec RENAME_NOREPLACE=1, RENAME_EXCHANGE=2.", "Echange atomique de fichiers."),
+("symlink", "Fichiers", "int symlink(const char *target, const char *linkpath)", "Cree un lien symbolique.", "Persistance et détournement de chemin (symlink attack)."),
+("symlinkat", "Fichiers", "int symlinkat(const char *, int, const char *)", "symlink relatif.", "Variante moderne."),
+("link", "Fichiers", "int link(const char *old, const char *new)", "Cree un lien physique.", "Persistance : meme inode, deux chemins ; survive a la suppression de l'un."),
+("linkat", "Fichiers", "int linkat(int, const char *, int, const char *, int)", "link relatif (AT_SYMLINK_FOLLOW=0x400).", "Variante moderne."),
+("readlink", "Fichiers", "ssize_t readlink(const char *path, char *buf, size_t bufsiz)", "Lit la cible d'un lien symbolique.", "Resolution de /proc/self/exe pour retrouver le chemin du binaire (anti-sandbox)."),
+("readlinkat", "Fichiers", "ssize_t readlinkat(int, const char *, char *, size_t)", "readlink relatif.", "Variante moderne."),
+("chmod", "Fichiers", "int chmod(const char *path, mode_t mode)", "Change les permissions (mode octal, ex. 0o755, 0o700).", "Persistence : rendre un binaire executable ou lire un fichier sensible."),
+("fchmod", "Fichiers", "int fchmod(int fd, mode_t mode)", "chmod sur un fd.", "Modification discrete apres ouverture."),
+("fchmodat", "Fichiers", "int fchmodat(int, const char *, mode_t, int)", "chmod relatif.", "Variante moderne."),
+("chown", "Fichiers", "int chown(const char *path, uid_t owner, gid_t group)", "Change proprietaire/groupe (privilegie).", "Préparation d'un binaire SUID."),
+("fchown", "Fichiers", "int fchown(int fd, uid_t, gid_t)", "chown sur fd.", "Variante sur descripteur."),
+("lchown", "Fichiers", "int lchown(const char *, uid_t, gid_t)", "chown sans suivre les liens.", "Variante lien symbolique."),
+("chdir", "Fichiers", "int chdir(const char *path)", "Change le repertoire courant.", "Anti-analysis : verification que le binaire tourne depuis le bon repertoire (ou /tmp)."),
+("fchdir", "Fichiers", "int fchdir(int fd)", "chdir via un fd.", "Variante sur descripteur."),
+("chroot", "Securite", "int chroot(const char *path)", "Change la racine du systeme de fichiers (privilegie).", "Confinement d'un service ou d'un malware ; une sortie de chroot est une étape d'évasion."),
+("pivot_root", "Securite", "int pivot_root(const char *new_root, const char *put_old)", "Change la racine dans un namespace de montage.", "Conteneurs / initramfs."),
+("mount", "Securite", "int mount(const char *src, const char *tgt, const char *fstype, unsigned long flags, const void *data)", "Monte un systeme de fichiers (privilegie).", "Montage de procfs pour enumerer les processus, ou de partages réseau."),
+("umount2", "Securite", "int umount2(const char *target, int flags)", "Demonte (MNT_DETACH=2).", "Effacement de traces de montage."),
+("truncate", "Fichiers", "int truncate(const char *path, off_t length)", "Tronque un fichier a une taille donnee.", "Destruction de contenu, preparation d'ecriture."),
+("ftruncate", "Fichiers", "int ftruncate(int fd, off_t length)", "Tronque via fd.", "Utilise avant mmap pour dimensionner un fichier."),
+("statfs", "Fichiers", "int statfs(const char *path, struct statfs *buf)", "Statistiques du systeme de fichiers.", "Anti-VM : petite capacite disque = environnement de test ; verifie l'espace disponible avant ecriture."),
+("fstatfs", "Fichiers", "int fstatfs(int fd, struct statfs *buf)", "statfs via fd.", "Variante sur descripteur."),
+("sync", "Fichiers", "void sync(void)", "Synchronise tous les systemes de fichiers montes.", "Forcer l'ecriture sur disque avant un reboot ou une destruction."),
+("syncfs", "Fichiers", "int syncfs(int fd)", "Synchronise le systeme de fichiers contenant fd.", "Variante ciblee."),
+("fsync", "Fichiers", "int fsync(int fd)", "Synchronise les donnees et metadonnees d'un fd.", "Persistance fiable d'un fichier ecrit."),
+("fdatasync", "Fichiers", "int fdatasync(int fd)", "Synchronise les donnees seules.", "Variante plus rapide."),
+("umask", "Fichiers", "mode_t umask(mode_t mask)", "Definit le masque de permissions a la creation.", "Controle de la visibilite des fichiers crees (ex. 0o077)."),
+("getcwd", "Fichiers", "char *getcwd(char *buf, size_t size)", "Retourne le repertoire de travail courant.", "Anti-analysis : comparaison avec un chemin attendu (/tmp, bureau, etc.)."),
+("getdents64", "Fichiers", "int getdents64(unsigned int fd, struct linux_dirent64 *, unsigned int n)", "Liste les entrees d'un repertoire (format noyau).", "Enumeration de fichiers, recherche de clefs/identifiants, enumeration des processus via /proc."),
+("splice", "IO", "ssize_t splice(int fd_in, loff_t *, int fd_out, loff_t *, size_t, unsigned int)", "Deplace des donnees entre deux fd sans passer par l'espace utilisateur.", "Zero-copy, utilisé par des proxies/relais haute performance."),
+("tee", "IO", "ssize_t tee(int fd_in, int fd_out, size_t, unsigned int)", "Duplique les donnees d'un pipe sans les consommer.", "Capture/Observation d'un flux sans le perturbier."),
+("vmsplice", "IO", "ssize_t vmsplice(int fd, const struct iovec *, unsigned int, unsigned int)", "Mappe des pages utilisateur dans un pipe.", "Variante de transfert zero-copy."),
+("sendfile64", "Reseau/Fichiers", "ssize_t sendfile64(...)", "Variante 64 bits de sendfile.", "Idem sendfile sur fichiers > 2 Go."),
+("copy_file_range", "Fichiers", "ssize_t copy_file_range(int fd_in, loff_t *, int fd_out, loff_t *, size_t, unsigned int)", "Copie fichier -> fichier dans le noyau.", "Copie rapide de fichiers (ransomware/exfiltration)."),
+("io_uring_setup", "IO", "int io_uring_setup(unsigned entries, struct io_uring_params *)", "Initialise une file d'IO asynchrone moderne.", "IO haute performance ; de plus en plus present dans les implants pour eviter les syscalls classiques traces."),
+("io_uring_enter", "IO", "int io_uring_enter(unsigned fd, unsigned to_submit, unsigned min_complete, unsigned flags, sigset_t *)", "Soumet/complete des operations io_uring.", "Permet read/write/recv/send via submission queue plutot que les syscalls classiques."),
+("io_uring_register", "IO", "int io_uring_register(unsigned fd, unsigned opcode, void *arg, unsigned nr_args)", "Enregistre des buffers/fd aupres de io_uring.", "Optimisation et fixation de ressources."),
+("pidfd_open", "Processus", "int pidfd_open(pid_t pid, unsigned int flags)", "Obtient un descripteur referencant un processus.", "Surveillance/injection controlee sans risque de recyclage de PID."),
+("pidfd_send_signal", "Processus", "int pidfd_send_signal(int pidfd, int sig, siginfo_t *, unsigned int)", "Envoie un signal via un pidfd.", "Variante sure de kill."),
+("memfd_create", "Memoire", "int memfd_create(const char *name, unsigned int flags)", "Cree un fichier anonyme en RAM (MFD_CLOEXEC=1, MFD_ALLOW_SEALING=2).", "Signature majeure de « fileless » : creer un ELF en memoire puis execve(/proc/self/fd/N)."),
+("userfaultfd", "Memoire", "int userfaultfd(int flags)", "Gere les page faults en espace utilisateur.", "Utilise par des exploits pour controler le timing de copie de donnees (heap feng shui) et par des packers."),
+("rseq", "Memoire", "int rseq(void *, unsigned int, int, unsigned int)", "Section critique restartable pour le noyau.", "Runtime threading moderne (glibc, Go, Rust) ; implique un champ dans TLS."),
+("getcpu", "Systeme", "int getcpu(unsigned *cpu, unsigned *node, struct getcpu_cache *)", "Identifie le CPU et le noeud NUMA courants.", "Anti-VM (nombre de CPU visibles) et optimisation d'affinite."),
+("sched_yield", "Processus", "int sched_yield(void)", "Cede volontairement le CPU.", "Boucle d'attente ou anti-timing."),
+("sched_getaffinity", "Processus", "int sched_getaffinity(pid_t, size_t, cpu_set_t *)", "Masque des CPU autorises.", "Anti-analysis : detection d'un CPU unique ou d'une affinité restreinte (taskset)."),
+("sched_setaffinity", "Processus", "int sched_setaffinity(pid_t, size_t, const cpu_set_t *)", "Fixe l'affinite CPU.", "Evasion de sandbox / contrôle de latence."),
+("sched_getscheduler", "Processus", "int sched_getscheduler(pid_t pid)", "Politique d'ordonnancement (SCHED_OTHER=0, SCHED_FIFO=1, SCHED_RR=2).", "Priorite temps reel = comportement suspect (anti-analysis ou persistance)."),
+("sched_setscheduler", "Processus", "int sched_setscheduler(pid_t, int, const struct sched_param *)", "Modifie la politique (privilegie pour RT).", "Elevation ou stabilisation de timing."),
+("sysinfo", "Systeme", "int sysinfo(struct sysinfo *info)", "Uptime, RAM, nombre de processus.", "Anti-sandbox : uptime tres faible = machine fraichement demarree pour analyse."),
+("uname", "Systeme", "int uname(struct utsname *buf)", "Nom du noyau, version, machine, domaine.", "Anti-VM / fingerprinting de l'environnement (version noyau, nom d'hote)."),
+("getrlimit", "Systeme", "int getrlimit(int resource, struct rlimit *rlim)", "Limites de ressources (RLIMIT_NOFILE=7, RLIMIT_CORE=4, RLIMIT_AS=9).", "Anti-debug : RLIMIT_CORE=0 empeche les core dumps."),
+("setrlimit", "Systeme", "int setrlimit(int resource, const struct rlimit *rlim)", "Modifie les limites.", "Auto-protection contre l'analyse (RLIMIT_CORE=0) ou preparation d'exploit."),
+("getrusage", "Systeme", "int getrusage(int who, struct rusage *usage)", "Consommation CPU et memoire du processus/fils.", "Mesure de temps pour anti-debug (ru_utime vs horloge murale)."),
+("times", "Systeme", "clock_t times(struct tms *buf)", "Temps CPU utilisateur/systeme.", "Anti-timing."),
+("getpriority", "Processus", "int getpriority(int which, int who)", "Priorite d'un processus.", "Observation de l'ordonnancement."),
+("setpriority", "Processus", "int setpriority(int which, int who, int prio)", "Modifie la priorite (nice).", "Priorite basse pour un miner ou un processus discret."),
+("ioprio_get", "IO", "int ioprio_get(int which, int who)", "Classe/priorite IO.", "Optimisation ou discretetion disque."),
+("ioprio_set", "IO", "int ioprio_set(int which, int who, int ioprio)", "Modifie la priorite IO.", "Ralentissement de l'ecriture pour eviter la detection."),
+("ioctl_NS", "Divers", "-", "Voir ioctl.", "Les codes ioctl specifiques (ex. 0x802c6e00) permettent d'identifier un peripherique ou un driver cible."),
+]
+
+
+def load_x86_syscalls():
+    """Lit syscall_64.tbl : retourne [(numero, abi, nom, entree)]."""
+    path = os.path.join(ROOT, "syscall_64.tbl")
+    out = []
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 4 and parts[0].isdigit():
+            out.append((int(parts[0]), parts[1], parts[2], parts[3]))
+    return out
+
+
+def load_arm64_syscalls():
+    """Lit unistd.h asm-generic : retourne [(numero, nom)] tries."""
+    path = os.path.join(ROOT, "unistd_generic.h")
+    out = {}
+    pat = re.compile(r"^#define\s+__NR_([A-Za-z0-9_]+)\s+(\d+)")
+    for line in open(path, encoding="utf-8"):
+        m = pat.match(line.strip())
+        if m:
+            out[int(m.group(2))] = m.group(1)
+    return sorted(out.items())
+
+
+if __name__ == "__main__":
+    print("x86-64 syscalls:", len(load_x86_syscalls()))
+    print("ARM64 syscalls:", len(load_arm64_syscalls()))
+    print("Descriptions:", len(SYSCALL_INFO))

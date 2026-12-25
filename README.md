@@ -1,6 +1,7 @@
 # <span style="color:#50FA7B">**Reverse Engineering**</span>
 
-<img width="1248" height="832" alt="OIG2" src="https://github.com/user-attachments/assets/0ece30de-573d-4a81-ae17-2f05cadaf549" />
+<img width="1024" height="576" alt="Definition-and-Meaning-of-Reverse-Engineering" src="https://github.com/user-attachments/assets/c8fd6a7c-a2a3-4d73-b788-74e56b5079ec" />
+
 
 
 > <span style="color:#FFB86C">**Auteur**</span> : **hackers tchad**  

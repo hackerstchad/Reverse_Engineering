@@ -1,5 +1,8 @@
 # <span style="color:#50FA7B">**Reverse Engineering**</span>
 
+<img width="1248" height="832" alt="OIG2" src="https://github.com/user-attachments/assets/0ece30de-573d-4a81-ae17-2f05cadaf549" />
+
+
 > <span style="color:#FFB86C">**Auteur**</span> : **hackers tchad**  
 > <span style="color:#8BE9FD">**Langue**</span> : Francais  
 > <span style="color:#FFB86C">**Plateforme de laboratoire**</span> : **Arch Linux** (x86-64, AArch64, multi-architectures par emulation)  
